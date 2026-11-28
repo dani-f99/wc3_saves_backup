@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 try:
@@ -114,16 +114,24 @@ DEFAULT_CONFIG = {
     "keep_manual": 0,
     "safety_backup_before_restore": True,
     "verify_after_backup": True,
+    "max_backups": 50,              # roll-over: total cap over all kinds and PCs, oldest unpinned go first (0 = off)
+    "launch_method": "battlenet",   # "battlenet" = through the Battle.net app, "direct" = run Warcraft III.exe
+    "backup_before_launch": True,   # quick backup (if anything changed) before starting the game
+    "close_timeout_seconds": 20,    # how long to wait for a graceful close before offering to force it
     "port": 8765,
     "open_browser": True,
 }
 BOOL_FIELDS = ("auto_on_change", "auto_on_game_exit", "safety_backup_before_restore",
-               "verify_after_backup", "open_browser")
+               "verify_after_backup", "open_browser", "backup_before_launch")
 INT_FIELDS = {
     "keep_auto": (0, 1000), "keep_pre_restore": (0, 1000), "keep_manual": (0, 100000),
     "auto_interval_minutes": (0, 10080), "auto_quiet_seconds": (10, 3600),
     "auto_min_gap_minutes": (0, 1440), "port": (1024, 65535),
+    "max_backups": (0, 100000), "close_timeout_seconds": (5, 120),
 }
+LAUNCH_METHODS = ("battlenet", "direct")
+EXPORT_MARKER = "wc3backup-export.json"
+BATTLENET_PRODUCT = "W3"            # Battle.net product code for Warcraft III
 
 
 class UserError(Exception):
@@ -370,9 +378,26 @@ if sys.platform == "win32":
     _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
     _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+
+    _u32 = ctypes.WinDLL("user32", use_last_error=True)
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _u32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WM_CLOSE = 0x0010
 
 
-def _process_names() -> list[str]:
+def _process_list() -> list[tuple[str, int]]:
+    """(exe name, pid) of every running process."""
     if sys.platform != "win32":
         return []
     try:
@@ -382,25 +407,146 @@ def _process_names() -> list[str]:
         try:
             entry = _PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(entry)
-            names = []
+            out = []
             ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
             while ok:
-                names.append(entry.szExeFile)
+                out.append((entry.szExeFile, int(entry.th32ProcessID)))
                 ok = _k32.Process32NextW(snap, ctypes.byref(entry))
-            return names
+            return out
         finally:
             _k32.CloseHandle(snap)
     except Exception:
         try:
-            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+            res = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
                                  errors="replace", timeout=15, creationflags=NO_WINDOW).stdout
-            return [line.split('","', 1)[0].strip('"') for line in out.splitlines() if line.startswith('"')]
+            out = []
+            for line in res.splitlines():
+                cols = [c.strip('"') for c in line.split('","')]
+                if len(cols) > 1 and cols[1].isdigit():
+                    out.append((cols[0].lstrip('"'), int(cols[1])))
+            return out
         except Exception:
             return []
 
 
+def _process_names() -> list[str]:
+    return [name for name, _ in _process_list()]
+
+
+def process_start_time(pid: int) -> float | None:
+    """When a process was started (Unix time), or None if Windows won't tell us."""
+    if sys.platform != "win32":
+        return None
+    h = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not _k32.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+            return None
+        ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return ticks / 1e7 - 11644473600.0 if ticks else None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def game_processes() -> list[dict]:
+    return [{"name": name, "pid": pid, "started": process_start_time(pid)}
+            for name, pid in _process_list() if name.lower() in GAME_PROCESSES]
+
+
 def running_game_processes() -> list[str]:
     return sorted({n for n in _process_names() if n.lower() in GAME_PROCESSES})
+
+
+def post_close_to_windows(pids: set[int]) -> int:
+    """Ask a program to close the polite way (like clicking its X): send WM_CLOSE to its visible windows."""
+    if sys.platform != "win32" or not pids:
+        return 0
+    hwnds = []
+
+    @_WNDENUMPROC
+    def collect(hwnd, _lparam):
+        owner = wintypes.DWORD()
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value in pids and _u32.IsWindowVisible(hwnd):
+            hwnds.append(hwnd)
+        return True
+
+    _u32.EnumWindows(collect, 0)
+    for hwnd in hwnds:
+        _u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    return len(hwnds)
+
+
+def terminate_process(pid: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    h = _k32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if h:
+        try:
+            if _k32.TerminateProcess(h, 1):
+                return True
+        finally:
+            _k32.CloseHandle(h)
+    res = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=30,
+                         creationflags=NO_WINDOW)
+    return res.returncode == 0
+
+
+def battlenet_exe() -> Path | None:
+    candidates = []
+    if winreg is not None:
+        loc = _reg_value(winreg.HKEY_LOCAL_MACHINE,
+                         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Battle.net", "InstallLocation")
+        if loc:
+            candidates.append(Path(loc) / "Battle.net.exe")
+    for env in ("ProgramFiles(x86)", "ProgramFiles"):
+        if os.environ.get(env):
+            candidates.append(Path(os.environ[env]) / "Battle.net" / "Battle.net.exe")
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def game_exe() -> Path | None:
+    install = game_info().get("install_dir")
+    if not install:
+        return None
+    for sub in (("_retail_", "x86_64"), ("_retail_", "x86")):
+        exe = Path(install).joinpath(*sub, "Warcraft III.exe")
+        if exe.is_file():
+            return exe
+    return None
+
+
+def launch_command(method: str) -> tuple[str, Path, str]:
+    """(command line, working folder, description) for starting Warcraft III."""
+    bnet, exe = battlenet_exe(), game_exe()
+    order = ["battlenet", "direct"] if method != "direct" else ["direct", "battlenet"]
+    for m in order:
+        if m == "battlenet" and bnet:
+            return f'"{bnet}" --exec="launch {BATTLENET_PRODUCT}"', bnet.parent, "through Battle.net"
+        if m == "direct" and exe:
+            return f'"{exe}" -launch -uid w3', exe.parent.parent, "directly (Warcraft III.exe)"
+    raise UserError("Couldn't find Battle.net or Warcraft III on this PC. Is the game installed?",
+                    code="not_installed")
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m = rem // 60
+    if h:
+        return f"{h} h {m:02d} min"
+    return f"{m} min" if m else f"{seconds} s"
+
+
+def fmt_size(n: float) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
 
 
 def startup_shortcut_path() -> Path:
@@ -633,6 +779,7 @@ class Engine:
         self._manifest_cache: dict = {}
         self._fallback_log = self.config_path.parent / "local-activity-log.jsonl"
         self._cleanup_partials()
+        self.play = PlayTracker(self)
 
     # ---- paths
     @property
@@ -746,8 +893,8 @@ class Engine:
             except OSError:
                 continue
         actions = {"backups": {"backup"}, "restores": {"restore"}, "cleanup": {"delete", "prune"},
-                   "imports": {"import"}, "verify": {"verify"}, "settings": {"settings", "edit", "startup"},
-                   "app": {"app"}}
+                   "imports": {"import", "export"}, "verify": {"verify"},
+                   "settings": {"settings", "edit", "startup"}, "app": {"app"}, "game": {"game", "play"}}
         if action == "problems":
             entries = [e for e in entries if e.get("result") not in ("ok", "skipped")]
         elif action in actions:
@@ -982,6 +1129,7 @@ class Engine:
             free = shutil.disk_usage(probe).free
         except OSError:
             free = None
+        procs = game_processes()
         return {
             "app": {"name": APP_NAME, "version": APP_VERSION},
             "pc": self.pc,
@@ -990,10 +1138,15 @@ class Engine:
             "wc3": {"dir": str(wc3), "exists": exists, "auto_detected": not self.config.get("wc3_dir"),
                     "accounts": account_summary(wc3) if exists else [], "file_count": len(entries),
                     "total_size": sum(e["size"] for e in entries)},
-            "game": {**game_info(), "running": running_game_processes()},
+            "game": {**game_info(), "running": sorted({p["name"] for p in procs}),
+                     "started": min((p["started"] for p in procs if p.get("started")), default=None),
+                     "launch_method": self.config.get("launch_method", "battlenet"),
+                     "can_launch": bool(battlenet_exe() or game_exe())},
+            "play": self.play_summary(),
             "sync": {"backed_up": matching is not None, "matching": brief(matching), "changes_vs_latest": changes},
             "latest_backup": latest,
             "storage": {"dir": str(bdir), "exists": bdir.is_dir(), "count": len(good),
+                        "max": int(self.config.get("max_backups") or 0),
                         "broken": len(backups) - len(good), "total_size": sum(b.get("zip_size") or 0 for b in good),
                         "free": free, "pcs": sorted({(b.get("pc") or {}).get("name") or "?" for b in good})},
         }
@@ -1087,7 +1240,7 @@ class Engine:
                  accounts=manifest["accounts"], latest_save=latest.get("name"),
                  game_version=manifest["game"].get("version"), duration_ms=int((time.time() - started) * 1000),
                  warnings=warnings[:20])
-        pruned = self._prune()
+        pruned = self._prune(keep_id=bid)
         result = dict(summ)
         result["pruned"] = [brief(b) for b in pruned]
         return result
@@ -1300,7 +1453,7 @@ class Engine:
                      made_on=(summ.get("pc") or {}).get("name"))
             return brief(summ)
 
-    def _prune(self) -> list[dict]:
+    def _prune(self, keep_id: str | None = None) -> list[dict]:
         limits = {"auto": self.config.get("keep_auto", 0), "pre-restore": self.config.get("keep_pre_restore", 0),
                   "manual": self.config.get("keep_manual", 0)}
         mine = [b for b in self.list_backups() if not b.get("broken") and not b.get("pinned")
@@ -1318,6 +1471,23 @@ class Engine:
                              created_at=b.get("created_at"))
                 except OSError as ex:
                     self.log("prune", "failed", f"Could not remove #{b['serial']:04d}: {ex}", backup=b)
+
+        # Roll-over: total cap over all kinds and all PCs. Oldest unpinned go first; never the one just made.
+        cap = int(self.config.get("max_backups") or 0)
+        if cap > 0:
+            everything = [b for b in self.list_backups() if not b.get("broken")]   # newest first
+            excess = len(everything) - cap
+            if excess > 0:
+                oldest_first = [b for b in reversed(everything) if not b.get("pinned") and b["id"] != keep_id]
+                for b in oldest_first[:excess]:
+                    try:
+                        self._delete_files(self.backups_path / b["file"])
+                        removed.append(b)
+                        self.log("prune", message=f"Rolled over: removed oldest backup #{b['serial']:04d} "
+                                                  f"(limit of {cap} backups reached)", backup=b, kind=b.get("kind"),
+                                 created_at=b.get("created_at"), made_on=(b.get("pc") or {}).get("name"), limit=cap)
+                    except OSError as ex:
+                        self.log("prune", "failed", f"Could not remove #{b['serial']:04d}: {ex}", backup=b)
         if removed:
             self.generation += 1
         return removed
@@ -1327,7 +1497,14 @@ class Engine:
         with self.lock:
             self.busy = "Importing backup"
             try:
-                return self._import(Path(src), original_name)
+                src = Path(src)
+                if zipfile.is_zipfile(src):
+                    with zipfile.ZipFile(src) as z:
+                        is_bundle = EXPORT_MARKER in z.namelist()
+                    if is_bundle:
+                        self.busy = "Importing backup collection"
+                        return self._import_bundle(src, original_name)
+                return self._import(src, original_name)
             except zipfile.BadZipFile as ex:
                 self.log("import", "failed", f"Import of {original_name} failed: damaged zip ({ex})")
                 raise UserError(f"The zip file is damaged: {ex}")
@@ -1426,6 +1603,366 @@ class Engine:
                  original_id=(orig or {}).get("id"), original_created_at=manifest["created_at"])
         return summ
 
+    # ---- export / import of everything (all backups + activity log + play time in one file)
+    @property
+    def playtime_path(self) -> Path:
+        return self.backup_dir / "playtime"
+
+    def export_all(self, folder) -> dict:
+        if not folder or not str(folder).strip():
+            raise UserError("Choose a folder to save the export in.")
+        folder = Path(os.path.expandvars(str(folder).strip().strip('"'))).expanduser()
+        if not folder.is_dir():
+            raise UserError(f"Folder not found: {folder}")
+        r_folder, r_bdir = folder.resolve(), self.backup_dir.resolve()
+        if r_folder == r_bdir or r_bdir in r_folder.parents:
+            raise UserError("Save the export outside the backup folder - for example on a USB stick or in Downloads.")
+        with self.lock:
+            self.busy = "Exporting all backups"
+            try:
+                return self._export_all(folder)
+            except UserError as ex:
+                self.log("export", "failed", f"Export failed: {ex}", folder=str(folder))
+                raise
+            except OSError as ex:
+                self.log("export", "failed", f"Export failed: {ex}", folder=str(folder))
+                raise UserError(f"Export failed: {ex.strerror or ex}")
+            finally:
+                self.busy = None
+
+    def _export_all(self, folder: Path) -> dict:
+        started = time.time()
+        backups = [b for b in self.list_backups() if not b.get("broken")]
+        if not backups:
+            raise UserError("There are no backups to export yet.")
+        now = _now()
+        base = f"WC3-Backups-Export_{_safe_part(self.pc['name'])}_{now:%Y-%m-%d_%H-%M}"
+        final, n = folder / f"{base}.zip", 2
+        while final.exists():
+            final, n = folder / f"{base}_{n}.zip", n + 1
+        tmp = folder / (final.name + PARTIAL_SUFFIX)
+        counts = {"logs": 0, "playtime": 0}
+        try:
+            # Backups are zips already, so store them as-is (fast, no double compression).
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+                for b in backups:
+                    zp = self.backups_path / b["file"]
+                    z.write(zp, f"backups/{zp.name}")
+                    side = zp.with_suffix(".json")
+                    if side.exists():
+                        z.write(side, f"backups/{side.name}")
+                for sub, src_dir in (("logs", self.logs_path), ("playtime", self.playtime_path)):
+                    if src_dir.is_dir():
+                        for f in sorted(src_dir.glob("*.jsonl")):
+                            z.write(f, f"{sub}/{f.name}")
+                            counts[sub] += 1
+                z.writestr(EXPORT_MARKER, json.dumps({
+                    "format": 1, "kind": "wc3backup-export", "app": APP_NAME, "app_version": APP_VERSION,
+                    "exported_at": _iso(now), "pc": self.pc, "count": len(backups),
+                    "total_size": sum(b.get("zip_size") or 0 for b in backups),
+                    "backups": [{"id": b["id"], "serial": b.get("serial"), "file": b["file"], "kind": b.get("kind"),
+                                 "created_at": b.get("created_at"), "pc": (b.get("pc") or {}).get("name")}
+                                for b in backups],
+                }, indent=1, ensure_ascii=False))
+            with zipfile.ZipFile(tmp) as z:
+                bad = z.testzip()
+            if bad:
+                raise UserError(f"The export failed its integrity check ({bad}). Nothing was saved.")
+            os.replace(tmp, final)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        size = final.stat().st_size
+        self.log("export", message=f"Exported {len(backups)} backup(s) ({fmt_size(size)}) to {final}",
+                 file=str(final), backups=len(backups), size=size, logs=counts["logs"], playtime=counts["playtime"],
+                 duration_ms=int((time.time() - started) * 1000))
+        return {"path": str(final), "folder": str(folder), "size": size, "backups": len(backups), **counts}
+
+    def _import_bundle(self, src: Path, original_name: str) -> dict:
+        started = time.time()
+        dest_dir = self.backups_path
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        imported, skipped, failed, renumbered = [], [], [], []
+        with zipfile.ZipFile(src) as zb:
+            try:
+                info = json.loads(zb.read(EXPORT_MARKER))
+            except ValueError:
+                info = {}
+            names = set(zb.namelist())
+            existing = self.list_backups()
+            ids = {b["id"] for b in existing}
+            fps = {b.get("fingerprint") for b in existing if b.get("fingerprint")}
+            serials = {b.get("serial") for b in existing if b.get("serial")}
+            for name in sorted(names):
+                if not (name.startswith("backups/") and name.lower().endswith(".zip")) or name.count("/") != 1:
+                    continue
+                fname = name.split("/", 1)[1]
+                tmp = dest_dir / f".bundle-{uuid.uuid4().hex[:8]}{PARTIAL_SUFFIX}"
+                try:
+                    with zb.open(name) as s, open(tmp, "wb") as d:
+                        shutil.copyfileobj(s, d, CHUNK)
+                    m = self.read_manifest(tmp)
+                    for f in m.get("files", []):
+                        check_rel_path(f["path"])
+                    if m.get("id") in ids or (m.get("fingerprint") and m["fingerprint"] in fps):
+                        skipped.append({"file": fname, "serial": m.get("serial")})
+                        continue
+                    serial = m.get("serial")
+                    if not isinstance(serial, int) or serial <= 0 or serial in serials:
+                        new_serial = self._next_serial()
+                        self._rewrite_serial(tmp, new_serial)
+                        renumbered.append({"from": serial, "to": new_serial})
+                        m, serial = self.read_manifest(tmp), new_serial
+                    created = _parse_iso(m.get("created_at")) or _now()
+                    final = dest_dir / (f"WC3_{serial:04d}_{created:%Y-%m-%d_%H-%M-%S}_"
+                                        f"{_safe_part((m.get('pc') or {}).get('name') or 'PC')}.zip")
+                    if final.exists():
+                        final = final.with_name(f"{final.stem}_{m['id']}.zip")
+                    os.replace(tmp, final)
+                    old_side = {}
+                    if name[:-4] + ".json" in names:
+                        try:
+                            old_side = json.loads(zb.read(name[:-4] + ".json"))
+                        except ValueError:
+                            old_side = {}
+                    summ = summarize_manifest(m)
+                    summ.update(note=str(old_side.get("note", m.get("note", "")))[:500],
+                                pinned=bool(old_side.get("pinned")), zip_size=final.stat().st_size, file=final.name)
+                    atomic_write_json(final.with_suffix(".json"), summ)
+                    ids.add(m["id"])
+                    serials.add(serial)
+                    if m.get("fingerprint"):
+                        fps.add(m["fingerprint"])
+                    imported.append(brief(summ))
+                except (UserError, zipfile.BadZipFile, ValueError, KeyError, OSError) as ex:
+                    failed.append({"file": fname, "error": str(ex)})
+                finally:
+                    tmp.unlink(missing_ok=True)
+            log_added = self._merge_jsonl(zb, "logs/", self.logs_path)
+            play_added = self._merge_jsonl(zb, "playtime/", self.playtime_path)
+        self.generation += 1
+        src_pc = (info.get("pc") or {}).get("name") or "another PC"
+        total = len([b for b in self.list_backups() if not b.get("broken")])
+        cap = int(self.config.get("max_backups") or 0)
+        result = {"bundle": True, "imported": imported, "skipped": skipped, "failed": failed, "renumbered": renumbered,
+                  "log_entries": log_added, "play_sessions": play_added, "exported_on": src_pc,
+                  "exported_at": info.get("exported_at"), "total_now": total,
+                  "over_limit": max(0, total - cap) if cap else 0, "limit": cap}
+        self.log("import", "ok" if not failed else "partial",
+                 f"Imported backup collection {original_name or ''} from {src_pc}: {len(imported)} new, "
+                 f"{len(skipped)} already here" + (f", {len(failed)} failed" if failed else ""),
+                 file=original_name, exported_on=src_pc, exported_at=info.get("exported_at"),
+                 imported=[b["serial"] for b in imported], skipped=len(skipped), renumbered=renumbered,
+                 failed=failed[:10], log_entries=log_added, play_sessions=play_added,
+                 duration_ms=int((time.time() - started) * 1000))
+        return result
+
+    @staticmethod
+    def _rewrite_serial(zpath: Path, new_serial: int) -> None:
+        """Give an imported backup a new serial number (the old one is kept in the manifest's origin)."""
+        tmp2 = zpath.with_name(zpath.name + ".renum" + PARTIAL_SUFFIX)
+        try:
+            with zipfile.ZipFile(zpath) as zin, zipfile.ZipFile(tmp2, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                m = json.loads(zin.read(MANIFEST_NAME))
+                origin = m.get("origin") if isinstance(m.get("origin"), dict) else {}
+                origin["serial_before_import"] = m.get("serial")
+                m["origin"], m["serial"] = origin, new_serial
+                for info in zin.infolist():
+                    if info.filename == MANIFEST_NAME:
+                        continue
+                    zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zi.external_attr = info.external_attr
+                    zi.file_size = info.file_size
+                    with zin.open(info) as s, zout.open(zi, "w", force_zip64=info.file_size > ZIP64_LIMIT) as d:
+                        shutil.copyfileobj(s, d, CHUNK)
+                zout.writestr(MANIFEST_NAME, json.dumps(m, indent=1, ensure_ascii=False))
+            os.replace(tmp2, zpath)
+        except BaseException:
+            tmp2.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _merge_jsonl(zb: zipfile.ZipFile, prefix: str, dest_dir: Path) -> int:
+        """Append entries we don't have yet (matched by id) - used for activity logs and play time."""
+        added = 0
+        for name in zb.namelist():
+            if not name.startswith(prefix):
+                continue
+            fname = name[len(prefix):]
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.jsonl", fname):
+                continue
+            dest = dest_dir / fname
+            have = set()
+            if dest.exists():
+                with open(dest, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        try:
+                            have.add(json.loads(line).get("id"))
+                        except (ValueError, AttributeError):
+                            pass
+            new = []
+            for line in zb.read(name).decode("utf-8", "replace").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("id") and e["id"] not in have:
+                    have.add(e["id"])
+                    new.append(json.dumps(e, ensure_ascii=False))
+            if new:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                with open(dest, "a", encoding="utf-8") as f:
+                    f.write("\n".join(new) + "\n")
+                added += len(new)
+        return added
+
+    # ---- play time
+    def play_sessions(self) -> list[dict]:
+        """All finished play sessions from every PC (newest first)."""
+        out, seen = [], set()
+        d = self.playtime_path
+        if d.is_dir():
+            for f in sorted(d.glob("*.jsonl")):
+                try:
+                    with open(f, encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            try:
+                                s = json.loads(line)
+                            except ValueError:
+                                continue
+                            if (isinstance(s, dict) and s.get("id") not in seen
+                                    and isinstance(s.get("seconds"), (int, float)) and s.get("t_start")):
+                                seen.add(s.get("id"))
+                                out.append(s)
+                except OSError:
+                    continue
+        out.sort(key=lambda s: s["t_start"], reverse=True)
+        return out
+
+    def _others_playing(self) -> list[dict]:
+        """Other PCs that are playing right now (only visible when the backup folder is shared/synced)."""
+        out = []
+        d = self.playtime_path
+        if not d.is_dir():
+            return out
+        mine = self.play.cur_file().name
+        for f in d.glob("*.current.json"):
+            if f.name == mine:
+                continue
+            try:
+                c = json.loads(f.read_text(encoding="utf-8"))
+                if time.time() - float(c.get("last_seen", 0)) < 120:
+                    out.append({"pc": (c.get("pc") or {}).get("name") or f.stem, "start": c.get("start")})
+            except (OSError, ValueError, TypeError):
+                continue
+        return out
+
+    def play_summary(self) -> dict:
+        sessions = self.play_sessions()
+        today = datetime.now().date()
+        return {"current": self.play.current_info(), "tracking": self.play.active,
+                "total_seconds": sum(s["seconds"] for s in sessions),
+                "today_seconds": sum(s["seconds"] for s in sessions
+                                     if datetime.fromtimestamp(s["t_start"]).date() == today),
+                "sessions": len(sessions)}
+
+    def playtime_stats(self, days: int = 14) -> dict:
+        sessions = self.play_sessions()
+        today = datetime.now().date()
+        by_pc: dict = {}
+        per_day: dict = {}
+        for s in sessions:
+            pc = s.get("pc") or {}
+            key = pc.get("id") or pc.get("name") or "?"
+            e = by_pc.setdefault(key, {"id": pc.get("id"), "name": pc.get("name") or "?", "seconds": 0, "sessions": 0,
+                                       "last_played": None, "_t": 0, "this_pc": pc.get("id") == self.pc["id"]})
+            e["seconds"] += s["seconds"]
+            e["sessions"] += 1
+            if (s.get("t_end") or 0) > e["_t"]:
+                e["_t"], e["last_played"] = s.get("t_end") or 0, s.get("end")
+            day = datetime.fromtimestamp(s["t_start"]).date()
+            dsum = per_day.setdefault(day, [0, 0])
+            dsum[0] += s["seconds"]
+            dsum[1] += 1
+        for e in by_pc.values():
+            e.pop("_t", None)
+        by_day = [{"date": (today - timedelta(days=i)).isoformat(),
+                   "seconds": per_day.get(today - timedelta(days=i), [0, 0])[0],
+                   "sessions": per_day.get(today - timedelta(days=i), [0, 0])[1]} for i in range(days)]
+        longest = max(sessions, key=lambda s: s["seconds"], default=None)
+        return {
+            "total_seconds": sum(s["seconds"] for s in sessions), "sessions": len(sessions),
+            "today_seconds": by_day[0]["seconds"] if by_day else 0,
+            "week_seconds": sum(d["seconds"] for d in by_day[:7]),
+            "longest": longest, "by_pc": sorted(by_pc.values(), key=lambda e: -e["seconds"]),
+            "by_day": by_day, "recent": sessions[:40], "current": self.play.current_info(),
+            "tracking": self.play.active, "others_playing": self._others_playing(), "this_pc": self.pc["id"],
+        }
+
+    # ---- game control
+    def start_game(self) -> dict:
+        if game_processes():
+            raise UserError("Warcraft III is already running.", code="already_running", status=409)
+        cmd, cwd, how = launch_command(self.config.get("launch_method", "battlenet"))
+        pre = None
+        if self.config.get("backup_before_launch", True) and self.wc3_dir.is_dir():
+            try:
+                pre = self.create_backup(kind="auto", reason="Before starting Warcraft III", skip_if_unchanged=True)
+            except UserError:
+                pre = None  # already logged - never block playing because of a backup problem
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(cmd, cwd=str(cwd), creationflags=flags, close_fds=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as ex:
+            self.log("game", "failed", f"Could not start Warcraft III: {ex}", command=cmd)
+            raise UserError(f"Could not start Warcraft III: {ex.strerror or ex}")
+        made = pre if pre and not pre.get("skipped") else None
+        self.log("game", message=f"Started Warcraft III {how}"
+                 + (f" (backed up first as #{made['serial']:04d})" if made else ""),
+                 how=how, command=cmd, backup_first=made["serial"] if made else None)
+        return {"started": True, "how": how, "backup": brief(made),
+                "backup_skipped_duplicate_of": (pre or {}).get("duplicate_of")}
+
+    def close_game(self) -> dict:
+        """Ask the game to close like clicking its X. Doesn't force anything - see kill_game()."""
+        procs = game_processes()
+        if not procs:
+            return {"closed": True, "was_running": False}
+        pids = {p["pid"] for p in procs}
+        windows = post_close_to_windows(pids)
+        wait = int(self.config.get("close_timeout_seconds", 20)) if windows else 3
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(0.5)
+            if not any(p["pid"] in pids for p in game_processes()):
+                self.log("game", message="Closed Warcraft III (asked it to close normally)", windows=windows)
+                return {"closed": True, "was_running": True}
+        still = sorted({p["name"] for p in game_processes() if p["pid"] in pids})
+        self.log("game", "warning", f"Warcraft III did not close within {wait} s"
+                 + ("" if windows else " (no game window found to ask)"), windows=windows, still_running=still)
+        return {"closed": False, "still_running": still, "windows_signalled": windows, "waited": wait}
+
+    def kill_game(self) -> dict:
+        procs = game_processes()
+        if not procs:
+            return {"killed": 0, "was_running": False}
+        killed, failed = [], []
+        for p in procs:
+            (killed if terminate_process(p["pid"]) else failed).append(p["name"])
+        for _ in range(20):
+            if not game_processes():
+                break
+            time.sleep(0.25)
+        still = running_game_processes()
+        self.log("game", "warning" if not still else "failed",
+                 "Force-closed Warcraft III (anything not saved in-game was lost)"
+                 + (f" - still running: {', '.join(still)}" if still else ""), killed=killed, failed=failed)
+        if still:
+            raise UserError("Windows didn't let us close Warcraft III. Try ending it in Task Manager.")
+        return {"killed": len(killed), "was_running": True}
+
     # ---- settings
     def settings_info(self) -> dict:
         wc3 = self.wc3_dir
@@ -1445,6 +1982,7 @@ class Engine:
                           "wc3_exists": wc3.is_dir()},
             "config_path": str(self.config_path),
             "startup": startup_enabled(),
+            "launch": {"battlenet_exe": str(battlenet_exe() or ""), "game_exe": str(game_exe() or "")},
         }
 
     def update_settings(self, new: dict) -> dict:
@@ -1474,6 +2012,12 @@ class Engine:
             if k in new and bool(new[k]) != cfg.get(k):
                 cfg[k] = bool(new[k])
                 changed.append(k)
+        if "launch_method" in new:
+            if new["launch_method"] not in LAUNCH_METHODS:
+                raise UserError("Unknown way to start the game.")
+            if new["launch_method"] != cfg.get("launch_method"):
+                cfg["launch_method"] = new["launch_method"]
+                changed.append("launch_method")
         for k, (lo, hi) in INT_FIELDS.items():
             if k in new:
                 try:
@@ -1514,6 +2058,136 @@ def _cfg_get(cfg: dict, dotted: str):
 
 
 # --------------------------------------------------------------------------- automatic backups
+
+class PlayTracker:
+    """Play-time timer. One session = the lifetime of the Warcraft III process.
+
+    Finished sessions are appended to <backup folder>/playtime/<PC>_<pcid>.jsonl - one file per PC, so
+    totals add up across computers when the folder is carried around, shared or merged by an import.
+    The running session is checkpointed to <PC>_<pcid>.current.json on every poll, so a crash, reboot or
+    quitting the app mid-game loses at most one polling interval (the session continues if the same
+    game process is still running when the app starts again)."""
+
+    MIN_SECONDS = 10      # ignore blips (e.g. the game crashing at start-up)
+    STALE_SECONDS = 120   # longer gaps between polls mean the app/PC was not running
+
+    def __init__(self, engine: "Engine"):
+        self.engine = engine
+        self.current: dict | None = None
+        self.active = False   # True once the watcher is feeding us (i.e. the app is running)
+        self._loaded = False
+
+    def _base(self) -> str:
+        return f"{_safe_part(self.engine.pc['name'])}_{self.engine.pc['id'].replace('-', '')}"
+
+    def cur_file(self) -> Path:
+        return self.engine.playtime_path / f"{self._base()}.current.json"
+
+    def log_file(self) -> Path:
+        return self.engine.playtime_path / f"{self._base()}.jsonl"
+
+    def current_info(self) -> dict | None:
+        c = self.current
+        if not c:
+            return None
+        return {"start": c["start"], "start_at": _iso(datetime.fromtimestamp(c["start"]).astimezone()),
+                "elapsed": max(0.0, time.time() - c["start"]), "pc": self.engine.pc["name"]}
+
+    @staticmethod
+    def _keys(procs: list[dict]) -> list[str]:
+        return sorted(f"{p['pid']}:{int(p.get('started') or 0)}" for p in procs)
+
+    def _load(self) -> None:
+        self._loaded = True
+        try:
+            data = json.loads(self.cur_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("start") and data.get("last_seen") and data.get("id"):
+            data["recovered"] = True
+            self.current = data
+
+    def update(self, procs: list[dict], now: float | None = None) -> None:
+        now = now or time.time()
+        self.active = True
+        if not self._loaded:
+            self._load()
+        cur = self.current
+        if procs:
+            keys = self._keys(procs)
+            if cur and set(cur.get("keys") or []) & set(keys):
+                cur.update(last_seen=now, keys=sorted(set(cur["keys"]) | set(keys)))
+                cur.pop("recovered", None)
+            else:
+                if cur:
+                    self._finish(cur, cur["last_seen"], "recovered")
+                starts = [p["started"] for p in procs if p.get("started")]
+                start = min(min(starts) if starts else now, now)
+                self.current = {"id": uuid.uuid4().hex, "start": start, "last_seen": now, "keys": keys,
+                                "exe": sorted({p["name"] for p in procs}),
+                                "pc": {"name": self.engine.pc["name"], "id": self.engine.pc["id"]}}
+            self._checkpoint()
+        elif cur:
+            recovered = cur.get("recovered")
+            stale = now - cur["last_seen"] > self.STALE_SECONDS
+            # The game exited somewhere between the last poll that saw it and this one: use the midpoint.
+            end = cur["last_seen"] if (recovered or stale) else (cur["last_seen"] + now) / 2
+            self._finish(cur, end, "recovered" if (recovered or stale) else "closed")
+            self.current = None
+
+    def _checkpoint(self) -> None:
+        try:
+            atomic_write_json(self.cur_file(), self.current)
+        except OSError:
+            pass  # backup folder unavailable right now - keep timing in memory
+
+    def _saves_between(self, t0: float, t1: float) -> list[str]:
+        found = []
+        root = self.engine.wc3_dir / "BattleNet"
+        try:
+            for p in root.rglob("*.w3z"):
+                try:
+                    mt = p.stat().st_mtime
+                except OSError:
+                    continue
+                if t0 <= mt <= t1:
+                    found.append((mt, p.stem))
+        except OSError:
+            pass
+        return [name for _, name in sorted(found)][:20]
+
+    def _finish(self, cur: dict, end: float, how: str) -> None:
+        try:
+            self.cur_file().unlink(missing_ok=True)
+        except OSError:
+            pass
+        seconds = int(max(0.0, end - cur["start"]))
+        if seconds < self.MIN_SECONDS:
+            return
+        saves = self._saves_between(cur["start"], end + 90)
+        s_dt = datetime.fromtimestamp(cur["start"]).astimezone()
+        e_dt = datetime.fromtimestamp(end).astimezone()
+        pc = self.engine.pc
+        rec = {"id": cur["id"], "pc": {"name": pc["name"], "user": pc["user"], "id": pc["id"]},
+               "start": _iso(s_dt), "end": _iso(e_dt), "start_utc": _utc_iso(s_dt), "end_utc": _utc_iso(e_dt),
+               "t_start": round(cur["start"], 3), "t_end": round(end, 3), "seconds": seconds, "ended": how,
+               "saves": saves, "game_version": game_info().get("version")}
+        try:
+            self.engine.playtime_path.mkdir(parents=True, exist_ok=True)
+            with open(self.log_file(), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError as ex:
+            self.engine.log("play", "failed", f"Could not save play time ({fmt_duration(seconds)}): {ex}")
+            return
+        self.engine.generation += 1
+        msg = f"Played Warcraft III for {fmt_duration(seconds)}"
+        if saves:
+            msg += " - saved: " + ", ".join(saves[:3]) + (", ..." if len(saves) > 3 else "")
+        if how == "recovered":
+            msg += " (the app or PC stopped meanwhile; counted until the game was last seen)"
+        self.engine.log("play", message=msg, seconds=seconds, started_at=rec["start"], ended_at=rec["end"],
+                        saves=saves, ended=how)
+
 
 class AutoBackupWatcher(threading.Thread):
     """Polls the save folder and the game process; makes 'auto' backups when needed."""
@@ -1562,7 +2236,12 @@ class AutoBackupWatcher(threading.Thread):
 
     def tick(self) -> None:
         eng, cfg, now = self.engine, self.engine.config, time.time()
-        game = bool(running_game_processes())
+        procs = game_processes()
+        game = bool(procs)
+        try:
+            self.engine.play.update(procs)
+        except Exception as ex:  # play time must never stop backups
+            self.state["play_error"] = str(ex)
         exited = self._was_running and not game
         self._was_running = game
         self.state.update(game_running=game, last_check=_iso(_now()))

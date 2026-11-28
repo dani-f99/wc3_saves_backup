@@ -25,6 +25,7 @@
   <nav class="wrap tabs" aria-label="Sections">
     <a href="#dashboard" data-tab="dashboard">Dashboard</a>
     <a href="#backups" data-tab="backups">Backups <span class="tab-count" id="tab-count-backups"></span></a>
+    <a href="#playtime" data-tab="playtime">Play time</a>
     <a href="#activity" data-tab="activity">Activity log</a>
     <a href="#settings" data-tab="settings">Settings</a>
   </nav>
@@ -45,6 +46,7 @@
         <div class="hint" id="hero-hint"></div>
       </form>
     </div>
+    <div class="card game-card" id="card-game"></div>
     <div class="grid3">
       <div class="card" id="card-last"></div>
       <div class="card" id="card-auto"></div>
@@ -68,10 +70,15 @@
       </select>
       <select id="bk-pc" aria-label="Filter by PC"><option value="">All PCs</option></select>
       <span class="spacer"></span>
-      <button class="btn" data-action="import">Import zip…</button>
+      <button class="btn" data-action="import" title="A single backup zip, or an 'Export all' file from another PC">Import…</button>
+      <button class="btn" data-action="export-all" title="Save every backup, the activity log and play time in one file">Export all…</button>
       <button class="btn primary" data-action="backup-now">Back up now</button>
     </div>
     <div id="backups-list"></div>
+  </section>
+
+  <section class="view" id="view-playtime" hidden>
+    <div id="playtime-body"><div class="skeleton">Loading…</div></div>
   </section>
 
   <section class="view" id="view-activity" hidden>
@@ -81,7 +88,8 @@
         <option value="backups">Backups</option>
         <option value="restores">Restores</option>
         <option value="cleanup">Deletions &amp; clean-up</option>
-        <option value="imports">Imports</option>
+        <option value="game">Game &amp; play time</option>
+        <option value="imports">Imports &amp; exports</option>
         <option value="verify">Verifications</option>
         <option value="settings">Settings &amp; edits</option>
         <option value="app">App start / stop</option>

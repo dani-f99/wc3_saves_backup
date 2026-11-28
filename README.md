@@ -26,8 +26,12 @@ Prefer a console window? Run `python wc3backup.py` (Ctrl+C stops it).
 | **Compare** | See which files differ between a backup and your current saves before you restore. |
 | **Verify** | Re-checks every file in a backup against its checksum. |
 | **Pin** | Pinned backups are never removed by clean-up and can't be deleted by accident. |
-| **Clean-up** | Keep the newest N automatic / safety / manual backups (per PC). |
-| **Several PCs** | Point the backup folder at a USB stick or a Google Drive / OneDrive / Dropbox folder. All PCs see each other's backups (labelled by PC) and each PC writes its own log file. |
+| **Start / close the game** | **▶ Start Warcraft III** on the Dashboard (through Battle.net, or directly; optional quick backup first). **Close game** asks the game to close normally; if it doesn't within the wait time (default 20 s), you're asked whether to force it closed. |
+| **Play time** | A live timer while you play. Every session is logged with start, end, length, PC and the saved games written. The **Play time** tab shows totals, per-PC numbers, the last 14 days and recent sessions, added up across all your PCs. |
+| **Roll-over** | Keep at most N backups in total (default 50). When a new backup goes over the limit, the oldest unpinned backups are removed first, of any type and from any PC. |
+| **Clean-up** | Also keep only the newest N automatic / safety / manual backups made on this PC. |
+| **Export / import all** | **Export all…** saves every backup, the activity log and play time as one `.zip`. **Import…** on another PC merges it in: duplicates are skipped, nothing is deleted. |
+| **Several PCs** | Carry the program folder around, export/import, or point the backup folder at a USB stick or a Google Drive / OneDrive / Dropbox folder. Backups, log entries and play time are always labelled by PC. |
 | **Import / download** | Download any backup as a zip; import zips from another PC or a hand-made zip of the `Warcraft III` folder. |
 | **Different account** | Restoring a backup from another Battle.net account folder offers to move its saves into this PC's account folder. |
 | **Start with Windows** | Optional; runs silently in the background so automatic backups always happen. |
@@ -52,6 +56,8 @@ WC3 Save Backup\                         (this folder)
         backups\WC3_0007_2026-11-27_22-15-03_MYPC.zip    the backup
         backups\WC3_0007_2026-11-27_22-15-03_MYPC.json   summary, note, pinned flag
         logs\MYPC_<pc-id>.jsonl                          activity log (one file per PC)
+        playtime\MYPC_<pc-id>.jsonl                      play sessions (one file per PC)
+        playtime\MYPC_<pc-id>.current.json               the session running right now
         repository.json                                  serial-number counter
 ```
 
@@ -59,6 +65,13 @@ A backup folder setting that points inside the program folder is saved as a rela
 working after the folder is moved or the USB stick gets a different drive letter.
 
 ## Moving to another computer
+
+**If the other PC already has its own copy of this program** (with its own backups): click
+**Backups → Export all…**, save the file to a USB stick, and on the other PC click **Backups → Import…**
+and choose that file. Everything is merged: backups that already exist are skipped, serial numbers
+that are already taken get new ones, and the activity log and play time are combined.
+
+**Otherwise, take the whole program along:**
 
 1. Quit the app (**Quit app** at the bottom of the page).
 2. Copy the whole `WC3 Save Backup` folder to a USB stick or the other PC.
@@ -95,6 +108,11 @@ python wc3backup.py status
 - The web page is only reachable from this PC (`127.0.0.1`), and every request needs a session key
   embedded in the page, so other websites can't control the app.
 - The PC ID is a hash of Windows' machine ID. It identifies the PC without exposing the ID itself.
+- Play time is measured while the app is running (the Warcraft III process from start to exit, checked
+  every 15 seconds). If the app or PC stops mid-game, the session is counted until the game was last seen;
+  if the app restarts while the same game is still running, the session simply continues.
+- **Force close** ends the game immediately: anything not saved in-game is lost. It's only offered after
+  the normal close didn't work, and always asks first.
 - If the app doesn't start when you double-click the launcher, look in `wc3backup-app.log` next to
   `wc3backup.py`, or run `python wc3backup.py` in a terminal to see the error.
 - To remove it completely: untick *Start with Windows* in Settings (or delete

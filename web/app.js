@@ -13,7 +13,8 @@
   };
   const KINDS = { manual: 'Manual', auto: 'Automatic', 'pre-restore': 'Safety copy', imported: 'Imported', unknown: 'Unknown' };
   const ACTIONS = { backup: 'Backup', restore: 'Restore', delete: 'Delete', prune: 'Clean-up', import: 'Import',
-    verify: 'Verify', settings: 'Settings', edit: 'Edit', startup: 'Startup', app: 'App' };
+    verify: 'Verify', settings: 'Settings', edit: 'Edit', startup: 'Startup', app: 'App', game: 'Game',
+    play: 'Play time', export: 'Export' };
   const RESULTS = { ok: 'OK', failed: 'Failed', partial: 'Partial', warning: 'Warning', skipped: 'Skipped' };
 
   // ------------------------------------------------------------------ helpers
@@ -143,7 +144,7 @@
   }
 
   // ------------------------------------------------------------------ tabs
-  const TABS = ['dashboard', 'backups', 'activity', 'settings'];
+  const TABS = ['dashboard', 'backups', 'playtime', 'activity', 'settings'];
   function setTab(tab) {
     if (!TABS.includes(tab)) tab = 'dashboard';
     state.tab = tab;
@@ -155,6 +156,7 @@
     $$('.view').forEach(v => { v.hidden = v.id !== 'view-' + tab; });
     if (tab === 'backups') loadBackups();
     if (tab === 'activity') loadLog();
+    if (tab === 'playtime') loadPlaytime();
     if (tab === 'settings') loadSettings();
     if (tab === 'dashboard') renderDashboard();
   }
@@ -171,6 +173,7 @@
       if (changed) {
         await Promise.all([loadBackups(true), loadRecent()]);
         if (state.tab === 'activity') loadLog();
+        if (state.tab === 'playtime') loadPlaytime();
       }
       renderChips();
       renderDashboard();
@@ -214,8 +217,10 @@
     if (!s) return;
     const chips = [];
     if (s.busy) chips.push(`<span class="chip info pulse"><span class="dot"></span>${esc(s.busy)}…</span>`);
-    if (s.game.running && s.game.running.length) chips.push('<span class="chip warn pulse"><span class="dot"></span>Warcraft III is running</span>');
-    else chips.push('<span class="chip"><span class="dot"></span>Game closed</span>');
+    const playStart = playStartOf(s);
+    if (s.game.running && s.game.running.length) {
+      chips.push(`<span class="chip warn pulse"><span class="dot"></span>Playing${playStart ? ` <span class="live-timer mono" data-start="${playStart}"></span>` : ''}</span>`);
+    } else chips.push('<span class="chip"><span class="dot"></span>Game closed</span>');
     if (s.auto && s.auto.enabled) chips.push('<span class="chip ok"><span class="dot"></span>Auto-backup on</span>');
     else chips.push('<span class="chip"><span class="dot"></span>Auto-backup off</span>');
     if (!s.wc3.exists) chips.push('<span class="chip danger"><span class="dot"></span>Save folder not found</span>');
@@ -276,6 +281,7 @@
       ? 'Warcraft III is running. Save in-game first - a backup copies what is on disk right now.'
       : (s.sync.backed_up ? 'Nothing new to back up, but you can still make a backup with a note.' : ''));
     $('#backup-btn').disabled = !s.wc3.exists || !!s.busy;
+    renderGameCard(s);
 
     // last backup
     setHTML($('#card-last'), latest ? `<h3>Last backup</h3>
@@ -315,7 +321,7 @@
     // storage
     const st = s.storage;
     setHTML($('#card-storage'), `<h3>Backup storage</h3>
-      <div class="big-number">${plural(st.count, 'backup')}</div>
+      <div class="big-number">${plural(st.count, 'backup')}${st.max ? ` <span class="muted" style="font-size:14px;font-weight:500">of ${st.max} max</span>` : ''}</div>
       <div class="muted">${bytes(st.total_size)} used${st.free != null ? ` · ${bytes(st.free)} free on that drive` : ''}</div>
       <p class="mono" style="margin:10px 0 0;overflow-wrap:anywhere;font-size:12px">${esc(st.dir)}</p>
       ${st.pcs.length > 1 ? `<div class="muted" style="font-size:12.5px;margin-top:4px">Backups from: ${esc(st.pcs.join(', '))}</div>` : ''}
@@ -706,7 +712,8 @@
     try {
       const r = await busy(`Importing ${file.name}…`, () => api('/api/import',
         { method: 'POST', raw: file, headers: { 'X-Filename': encodeURIComponent(file.name) } }));
-      toast(`<b>Imported as backup ${serial(r.backup.serial)}</b> (made on ${esc(r.backup.pc?.name || 'unknown PC')}).`, 'ok', 7000);
+      if (r.bundle) showBundleResult(r.bundle);
+      else toast(`<b>Imported as backup ${serial(r.backup.serial)}</b> (made on ${esc(r.backup.pc?.name || 'unknown PC')}).`, 'ok', 7000);
       refreshAll();
     } catch (e) { toast(esc(e.message), e.code === 'duplicate' ? 'warn' : 'error', 8000); }
   }
@@ -725,6 +732,162 @@
     note.className = 'card empty';
     note.innerHTML = '<b>WC3 Save Backup has stopped.</b>Automatic backups are paused. Start it again with “Start WC3 Backup”. You can close this tab.';
     main.append(note);
+  }
+
+  // ------------------------------------------------------------------ game: timer, start, close
+  const playStartOf = s => (s.play && s.play.current && s.play.current.start) || (s.game && s.game.started) || null;
+  function clock(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), x = sec % 60;
+    return (h ? `${h}:${String(m).padStart(2, '0')}` : String(m)) + ':' + String(x).padStart(2, '0');
+  }
+  function tickTimers() {
+    const now = Date.now() / 1000;
+    $$('.live-timer').forEach(el => { const st = +el.dataset.start; if (st) el.textContent = clock(now - st); });
+  }
+  const hours = sec => duration(sec || 0);
+
+  function renderGameCard(s) {
+    const running = s.game.running && s.game.running.length;
+    const start = playStartOf(s);
+    const p = s.play || {};
+    const busyNow = !!s.busy;
+    const stats = `<div class="game-stats">
+        <div><span class="k">Today</span><span class="v">${esc(hours(p.today_seconds))}</span></div>
+        <div><span class="k">All PCs, all time</span><span class="v">${esc(hours(p.total_seconds))}</span></div>
+        <div><span class="k">Sessions</span><span class="v">${p.sessions || 0}</span></div>
+      </div>`;
+    let main;
+    if (running) {
+      main = `<div class="game-state playing"><span class="game-dot"></span><div>
+          <div class="game-title">Playing Warcraft III</div>
+          <div class="timer live-timer" data-start="${start || ''}">${start ? '' : '—'}</div>
+          <div class="muted">${start ? `Started ${esc(fmtSmart(start))}` : 'Timer starts in a moment…'}</div></div></div>`;
+    } else {
+      main = `<div class="game-state"><span class="game-dot off"></span><div>
+          <div class="game-title">Warcraft III is not running</div>
+          <div class="muted">${s.game.can_launch ? `Starts ${s.game.launch_method === 'direct' ? 'directly' : 'through Battle.net'}${s.wc3.exists && !s.sync.backed_up && (state.settings ? state.settings.config.backup_before_launch : true) ? ' — your saves are backed up first' : ''}.` : 'Warcraft III / Battle.net was not found on this PC.'}</div></div></div>`;
+    }
+    const action = running
+      ? `<button class="btn danger big" data-action="close-game" ${busyNow ? 'disabled' : ''}>Close game</button>`
+      : `<button class="btn primary big" data-action="start-game" ${(!s.game.can_launch || busyNow) ? 'disabled' : ''}>▶ Start Warcraft III</button>`;
+    setHTML($('#card-game'), `${main}${stats}<div class="game-actions">${action}<a class="btn ghost small" href="#playtime">Play time →</a></div>`);
+    tickTimers();
+  }
+
+  async function startGame() {
+    try {
+      const r = (await busy('Starting Warcraft III…', () => api('/api/game/start', { method: 'POST' }))).result;
+      let msg = `<b>Starting Warcraft III</b> ${esc(r.how)}.`;
+      if (r.backup) msg += ` Your saves were backed up first as <b>${serial(r.backup.serial)}</b>.`;
+      toast(msg + ' The play timer starts when the game is up.', 'ok', 8000);
+      refreshAll();
+    } catch (e) { toast(esc(e.message), e.code === 'already_running' ? 'warn' : 'error', 8000); }
+  }
+
+  async function closeGame() {
+    const ok = await confirmBox('Close Warcraft III?',
+      '<p>The game is asked to close normally — the same as clicking its close button. <b>Save your game first</b>: anything not saved in-game is lost.</p>', 'Close game');
+    if (!ok) return;
+    let r;
+    try { r = (await busy('Asking Warcraft III to close…', () => api('/api/game/close', { method: 'POST' }))).result; }
+    catch (e) { toast(esc(e.message), 'error'); return; }
+    if (r.closed) { toast(r.was_running ? 'Warcraft III closed.' : 'Warcraft III was not running.', 'ok'); refreshAll(); return; }
+    const why = r.windows_signalled
+      ? `It is still running after ${r.waited} seconds. It may be showing a question on screen (have a look first), or it may be stuck.`
+      : 'No game window was found to send the close request to, so the game may be stuck or running in the background.';
+    const kill = await confirmBox('Warcraft III didn\'t close',
+      `<p>${why}</p><p><b>Force it to close?</b> Anything not saved in-game is lost. If the game is writing a save at that exact moment, that one save could be damaged — your backups are not affected.</p>`,
+      'Force close', true);
+    if (!kill) return;
+    try {
+      const k = (await busy('Force-closing Warcraft III…', () => api('/api/game/kill', { method: 'POST' }))).result;
+      toast(k.was_running ? 'Warcraft III was force-closed.' : 'Warcraft III had already closed.', k.was_running ? 'warn' : 'ok');
+    } catch (e) { toast(esc(e.message), 'error', 9000); }
+    refreshAll();
+  }
+
+  // ------------------------------------------------------------------ export / import everything
+  async function exportAll() {
+    const list = state.backups.filter(b => !b.broken);
+    if (!list.length) { toast('There are no backups to export yet.', 'warn'); return; }
+    const total = list.reduce((n, b) => n + (b.zip_size || 0), 0);
+    const ok = await confirmBox('Export all backups',
+      `<p>All <b>${plural(list.length, 'backup')}</b> (${bytes(total)}), the activity log and your play time are saved as <b>one .zip file</b>.</p>
+       <p>On the other PC, click <b>Import…</b> in this app and choose that file. It is merged in: backups that are already there are skipped, and nothing on that PC is deleted.</p>
+       <p class="muted">Next, choose where to save it — for example a USB stick.</p>`, 'Choose folder…');
+    if (!ok) return;
+    let folder;
+    try { folder = (await api('/api/pick-folder', { method: 'POST', body: { title: 'Where should the export be saved?' } })).path; }
+    catch (e) { toast(esc(e.message), 'error'); return; }
+    if (!folder) return;
+    try {
+      const r = (await busy(`Exporting ${plural(list.length, 'backup')}…`, () => api('/api/export', { method: 'POST', body: { folder } }))).result;
+      openModal(`${head('Export complete')}<div class="modal-content">
+          <div class="callout ok"><b>Saved ${plural(r.backups, 'backup')}</b> (${bytes(r.size)}) plus the activity log and play time to:<br><span class="mono">${esc(r.path)}</span></div>
+          <p>On the other PC: start WC3 Save Backup → <b>Backups</b> → <b>Import…</b> → choose this file.</p></div>
+        <div class="modal-foot"><button class="btn" data-action="reveal-file" data-path="${esc(r.path)}">Show in folder</button>
+          <button class="btn primary" data-action="close-modal">Done</button></div>`);
+      refreshAll();
+    } catch (e) { toast(esc(e.message), 'error', 9000); }
+  }
+
+  function showBundleResult(b) {
+    const ok = !b.failed.length;
+    openModal(`${head(ok ? 'Import complete' : 'Import finished with problems')}<div class="modal-content">
+        <div class="callout ${ok ? 'ok' : 'warn'}"><b>${plural(b.imported.length, 'new backup')}</b> added from the export made on <b>${esc(b.exported_on)}</b>${b.exported_at ? ` (${esc(fmtLong(b.exported_at))})` : ''}.
+          ${b.skipped.length ? `<br>${plural(b.skipped.length, 'backup')} ${b.skipped.length === 1 ? 'was' : 'were'} already here and skipped.` : ''}</div>
+        <p>Activity log: ${plural(b.log_entries, 'entry', 'entries')} added · Play time: ${plural(b.play_sessions, 'session')} added.</p>
+        ${b.renumbered.length ? `<p class="muted">Some serial numbers were already used here, so these got new ones: ${b.renumbered.map(x => `${serial(x.from)} → ${serial(x.to)}`).join(', ')}.</p>` : ''}
+        ${b.over_limit ? `<div class="callout warn">You now have ${b.total_now} backups. With your roll-over limit of ${b.limit}, the ${plural(b.over_limit, 'oldest unpinned backup')} will be removed at the next backup. Pin the ones you want to keep, or raise the limit in Settings.</div>` : ''}
+        ${b.failed.length ? `<div class="callout danger"><b>Could not import:</b><ul>${b.failed.map(f => `<li><span class="mono">${esc(f.file)}</span>: ${esc(f.error)}</li>`).join('')}</ul></div>` : ''}
+      </div><div class="modal-foot"><button class="btn primary" data-action="close-modal">Done</button></div>`);
+  }
+
+  // ------------------------------------------------------------------ play time page
+  async function loadPlaytime() {
+    try { state.playtime = (await api('/api/playtime')).playtime; renderPlaytime(); }
+    catch (e) { if (!e.offline) toast(esc(e.message), 'error'); }
+  }
+  function renderPlaytime() {
+    const p = state.playtime;
+    if (!p) return;
+    const tile = (k, v, sub = '') => `<div class="card stat"><div class="k">${esc(k)}</div><div class="v">${v}</div>${sub ? `<div class="muted">${sub}</div>` : ''}</div>`;
+    const cur = p.current;
+    const dayName = iso => { const d = new Date(iso + 'T00:00:00'); const t = new Date(); t.setHours(0, 0, 0, 0);
+      const diff = Math.round((t - d) / 86400000);
+      return diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); };
+    const maxDay = Math.max(1, ...p.by_day.map(d => d.seconds));
+    const endedLabel = { closed: 'Game closed', recovered: 'App/PC stopped' };
+    setHTML($('#playtime-body'), `
+      ${cur ? `<div class="callout warn"><b>Playing now</b> on this PC — <span class="live-timer mono" data-start="${cur.start}"></span> (started ${esc(fmtSmart(cur.start))}). It's added to the totals when the game closes.</div>` : ''}
+      ${p.others_playing.length ? `<div class="callout info">${p.others_playing.map(o => `Playing now on <b>${esc(o.pc)}</b>`).join(' · ')}</div>` : ''}
+      ${!p.tracking ? '<div class="callout warn">Play time is only measured while this app is running.</div>' : ''}
+      <div class="stat-row">
+        ${tile('All PCs, all time', esc(hours(p.total_seconds)), plural(p.sessions, 'session'))}
+        ${tile('Last 7 days', esc(hours(p.week_seconds)))}
+        ${tile('Today', esc(hours(p.today_seconds)))}
+        ${tile('Longest session', p.longest ? esc(hours(p.longest.seconds)) : '—', p.longest ? esc(fmtDate(p.longest.start)) : '')}
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>By PC</h3>${p.by_pc.length ? `<table class="table plain"><thead><tr><th>PC</th><th class="num">Play time</th><th class="num">Sessions</th><th>Last played</th></tr></thead><tbody>
+          ${p.by_pc.map(x => `<tr><td>${esc(x.name)}${x.this_pc ? ' <span class="badge this-pc">this PC</span>' : ''}</td><td class="num">${esc(hours(x.seconds))}</td><td class="num">${x.sessions}</td><td class="nowrap">${esc(rel(x.last_played))}</td></tr>`).join('')}
+          </tbody></table>` : '<p class="muted">No play sessions recorded yet.</p>'}</div>
+        <div class="card"><h3>Last 14 days</h3><table class="table plain days"><tbody>
+          ${p.by_day.map(d => `<tr><td class="nowrap">${esc(dayName(d.date))}</td>
+            <td class="bar-cell"><span class="day-bar" style="width:${d.seconds ? Math.max(3, Math.round(d.seconds / maxDay * 100)) : 0}%"></span></td>
+            <td class="num">${d.seconds ? esc(hours(d.seconds)) : '<span class="faint">—</span>'}</td></tr>`).join('')}
+          </tbody></table></div>
+      </div>
+      <div class="card" style="margin-top:16px"><h3>Recent sessions</h3>${p.recent.length ? `<div class="table-wrap" style="border:0"><table class="table plain">
+        <thead><tr><th>Started</th><th class="num">Played</th><th>PC</th><th>Saved games written</th><th>Ended by</th></tr></thead><tbody>
+        ${p.recent.map(x => `<tr><td class="nowrap">${esc(fmtSmart(x.start))}<span class="sub">until ${esc(new Date(x.end).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }))}</span></td>
+          <td class="num">${esc(hours(x.seconds))}</td><td class="nowrap">${esc(x.pc?.name || '?')}${x.pc?.id === p.this_pc ? ' <span class="badge this-pc">this PC</span>' : ''}</td>
+          <td>${x.saves && x.saves.length ? esc(x.saves.slice(0, 4).join(', ')) + (x.saves.length > 4 ? ` +${x.saves.length - 4}` : '') : '<span class="faint">—</span>'}</td>
+          <td class="nowrap">${esc(endedLabel[x.ended] || x.ended || '')}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="muted">Start Warcraft III — your sessions show up here when the game closes.</p>'}</div>
+      <p class="faint" style="font-size:12px">Play time is measured while this app is running (the Warcraft III process from start to exit), separately for each PC, and added up across every PC whose backups are in this folder or merged in with Import.</p>`);
+    tickTimers();
   }
 
   // ------------------------------------------------------------------ activity log
@@ -808,11 +971,24 @@
         <label class="check"><input type="checkbox" id="st-startup" ${s.startup ? 'checked' : ''}><span>Start with Windows
           <small>Runs quietly in the background after you sign in, so automatic backups always happen. Open this page any time with “Start WC3 Backup”. Applies right away.</small></span></label>
       </div>
+      <div class="card"><h3>Game</h3>
+        <span class="setting-label">Start Warcraft III</span>
+        <label class="check"><input type="radio" name="st-launch" value="battlenet" ${c.launch_method !== 'direct' ? 'checked' : ''}><span>Through the Battle.net app (recommended)
+          <small>Battle.net signs you in and installs updates first. ${s.launch.battlenet_exe ? `Found: <span class="mono">${esc(s.launch.battlenet_exe)}</span>` : '<b>Battle.net was not found on this PC.</b>'}</small></span></label>
+        <label class="check"><input type="radio" name="st-launch" value="direct" ${c.launch_method === 'direct' ? 'checked' : ''}><span>Directly (Warcraft III.exe)
+          <small>A bit faster, but Battle.net must already be running and signed in. ${s.launch.game_exe ? `Found: <span class="mono">${esc(s.launch.game_exe)}</span>` : '<b>Warcraft III was not found on this PC.</b>'}</small></span></label>
+        <label class="check"><input type="checkbox" id="st-prelaunch" ${c.backup_before_launch ? 'checked' : ''}><span>Back up before starting the game
+          <small>Only if something changed since the last backup, so it's usually instant.</small></span></label>
+        <div class="inline-num">When closing the game, wait <input type="number" id="st-close-wait" min="5" max="120" value="${c.close_timeout_seconds}"> seconds for it to close by itself before offering to force it closed</div>
+        <div class="hint">Play time is measured while this app is running, for every PC separately, and added up across all PCs whose backups are in this folder.</div>
+      </div>
       <div class="card"><h3>Clean-up</h3>
+        <div class="inline-num"><b>Roll-over:</b> keep at most <input type="number" id="st-max" min="0" max="100000" value="${c.max_backups}"> backups in total</div>
+        <div class="hint" style="margin-bottom:8px">When a new backup goes over this limit, the oldest backups are removed first — of any type and from any PC. Pinned backups are never removed. 0 = no limit.</div>
         <div class="inline-num">Keep the newest <input type="number" id="st-keep-auto" min="0" max="1000" value="${c.keep_auto}"> automatic backups</div>
         <div class="inline-num">Keep the newest <input type="number" id="st-keep-pre" min="0" max="1000" value="${c.keep_pre_restore}"> safety copies</div>
         <div class="inline-num">Keep the newest <input type="number" id="st-keep-manual" min="0" max="100000" value="${c.keep_manual}"> manual backups</div>
-        <div class="hint">0 = keep all of them. Pinned backups are never removed. Each PC only cleans up the backups it made itself.</div>
+        <div class="hint">0 = keep all of them. These three per-type limits only clean up backups made on this PC.</div>
       </div>
       <div class="card"><h3>Safety &amp; app</h3>
         <label class="check"><input type="checkbox" id="st-safety" ${c.safety_backup_before_restore ? 'checked' : ''}><span>Make a safety copy before every restore <small>Lets you undo a restore. You can still untick it for a single restore.</small></span></label>
@@ -840,6 +1016,8 @@
       keep_auto: +v('st-keep-auto'), keep_pre_restore: +v('st-keep-pre'), keep_manual: +v('st-keep-manual'),
       safety_backup_before_restore: chk('st-safety'), verify_after_backup: chk('st-verify'),
       open_browser: chk('st-browser'), port: +v('st-port'),
+      max_backups: +v('st-max'), backup_before_launch: chk('st-prelaunch'), close_timeout_seconds: +v('st-close-wait'),
+      launch_method: ($('input[name="st-launch"]:checked') || { value: 'battlenet' }).value,
     };
   }
   async function saveSettings(ev) {
@@ -880,6 +1058,12 @@
         } catch (e) { toast(esc(e.message), 'error'); }
         break;
       case 'import': $('#import-file').click(); break;
+      case 'export-all': exportAll(); break;
+      case 'start-game': startGame(); break;
+      case 'close-game': closeGame(); break;
+      case 'reveal-file':
+        try { await api('/api/open', { method: 'POST', body: { which: 'file', path: el.dataset.path } }); } catch (e) { toast(esc(e.message), 'error'); }
+        break;
       case 'quit': quitApp(); break;
       case 'toggle-log':
         if (state.openLog.has(id)) state.openLog.delete(id); else state.openLog.add(id);
@@ -951,5 +1135,6 @@
   refreshStatus();
   api('/api/settings').then(s => { state.settings = s; }).catch(() => {});
   setInterval(() => { if (document.visibilityState === 'visible') refreshStatus(); }, 5000);
+  setInterval(tickTimers, 1000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshStatus(); });
 })();

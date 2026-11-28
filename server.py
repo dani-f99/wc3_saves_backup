@@ -60,6 +60,11 @@ ROUTES = [
     ("POST", r"/api/pick-folder", "pick_folder"),
     ("POST", r"/api/startup", "startup"),
     ("POST", r"/api/shutdown", "shutdown"),
+    ("POST", r"/api/game/start", "game_start"),
+    ("POST", r"/api/game/close", "game_close"),
+    ("POST", r"/api/game/kill", "game_kill"),
+    ("GET", r"/api/playtime", "playtime"),
+    ("POST", r"/api/export", "export_all"),
 ]
 
 
@@ -281,7 +286,23 @@ def make_handler(app: WebApp):
                 res = app.engine.import_backup(tmp, name)
             finally:
                 tmp.unlink(missing_ok=True)
-            return {"backup": res}
+            return {"bundle": res} if res.get("bundle") else {"backup": res}
+
+        def h_game_start(self, q):
+            return {"result": app.engine.start_game()}
+
+        def h_game_close(self, q):
+            return {"result": app.engine.close_game()}
+
+        def h_game_kill(self, q):
+            return {"result": app.engine.kill_game()}
+
+        def h_playtime(self, q):
+            return {"playtime": app.engine.playtime_stats()}
+
+        def h_export_all(self, q):
+            b = self._body()
+            return {"result": app.engine.export_all(b.get("folder"))}
 
         def h_log(self, q):
             try:
@@ -317,6 +338,12 @@ def make_handler(app: WebApp):
                 _, zpath = app.engine.find(str(b.get("id") or ""))
                 subprocess.Popen(["explorer", "/select,", str(zpath)])
                 return {"opened": str(zpath)}
+            elif which == "file":  # e.g. an export the app just wrote - only ever shows it in Explorer
+                fpath = Path(str(b.get("path") or ""))
+                if not fpath.is_absolute() or not fpath.is_file() or fpath.suffix.lower() != ".zip":
+                    raise eng.UserError("File not found.")
+                subprocess.Popen(["explorer", "/select,", str(fpath)])
+                return {"opened": str(fpath)}
             else:
                 raise eng.UserError("Unknown folder.")
             if not target.exists():
