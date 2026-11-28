@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="wc3-token" content="{{TOKEN}}">
+<meta name="color-scheme" content="dark light">
+<title>WC3 Save Backup</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#dashboard">
+      <img src="/favicon.svg" alt="" width="30" height="30">
+      <span>
+        <span class="brand-name">WC3 Save Backup</span>
+        <span class="brand-sub">Warcraft III: Reforged saves &amp; campaign progress</span>
+      </span>
+    </a>
+    <div class="chips" id="chips" aria-live="polite"></div>
+  </div>
+  <nav class="wrap tabs" aria-label="Sections">
+    <a href="#dashboard" data-tab="dashboard">Dashboard</a>
+    <a href="#backups" data-tab="backups">Backups <span class="tab-count" id="tab-count-backups"></span></a>
+    <a href="#activity" data-tab="activity">Activity log</a>
+    <a href="#settings" data-tab="settings">Settings</a>
+  </nav>
+</header>
+
+<div class="offline" id="offline" hidden>
+  <div class="wrap">The app isn't running anymore. Start it again with <b>Start WC3 Backup</b>, then reload this page.</div>
+</div>
+
+<main class="wrap">
+  <section class="view" id="view-dashboard">
+    <div class="card hero">
+      <div class="hero-main" id="hero-status"><div class="skeleton">Loading…</div></div>
+      <form class="hero-action" id="backup-form" autocomplete="off">
+        <label for="note">Note <span class="muted">(optional)</span></label>
+        <input id="note" name="note" maxlength="500" placeholder="e.g. Before the Forsaken Kingdom finale">
+        <button type="submit" class="btn primary big" id="backup-btn">Back up now</button>
+        <div class="hint" id="hero-hint"></div>
+      </form>
+    </div>
+    <div class="grid3">
+      <div class="card" id="card-last"></div>
+      <div class="card" id="card-auto"></div>
+      <div class="card" id="card-storage"></div>
+    </div>
+    <div class="grid2">
+      <div class="card" id="card-pc"></div>
+      <div class="card" id="card-recent"></div>
+    </div>
+  </section>
+
+  <section class="view" id="view-backups" hidden>
+    <div class="toolbar">
+      <input type="search" id="bk-q" placeholder="Search notes, saves, PC…" aria-label="Search backups">
+      <select id="bk-kind" aria-label="Filter by type">
+        <option value="">All types</option>
+        <option value="manual">Manual</option>
+        <option value="auto">Automatic</option>
+        <option value="pre-restore">Safety copies</option>
+        <option value="imported">Imported</option>
+      </select>
+      <select id="bk-pc" aria-label="Filter by PC"><option value="">All PCs</option></select>
+      <span class="spacer"></span>
+      <button class="btn" data-action="import">Import zip…</button>
+      <button class="btn primary" data-action="backup-now">Back up now</button>
+    </div>
+    <div id="backups-list"></div>
+  </section>
+
+  <section class="view" id="view-activity" hidden>
+    <div class="toolbar">
+      <select id="log-action" aria-label="Filter by action">
+        <option value="">All activity</option>
+        <option value="backups">Backups</option>
+        <option value="restores">Restores</option>
+        <option value="cleanup">Deletions &amp; clean-up</option>
+        <option value="imports">Imports</option>
+        <option value="verify">Verifications</option>
+        <option value="settings">Settings &amp; edits</option>
+        <option value="app">App start / stop</option>
+        <option value="problems">Problems only</option>
+      </select>
+      <select id="log-pc" aria-label="Filter by PC"><option value="">All PCs</option></select>
+      <input type="search" id="log-q" placeholder="Search the log…" aria-label="Search log">
+      <span class="spacer"></span>
+      <a class="btn" id="log-csv" href="#" download>Export CSV</a>
+    </div>
+    <div id="log-list"></div>
+  </section>
+
+  <section class="view" id="view-settings" hidden>
+    <form id="settings-form" autocomplete="off"><div class="skeleton">Loading…</div></form>
+  </section>
+</main>
+
+<footer class="wrap footer">
+  <span id="footer-info">WC3 Save Backup v{{VERSION}}</span>
+  <span class="spacer"></span>
+  <button class="btn ghost small" data-action="quit">Quit app</button>
+</footer>
+
+<dialog id="modal" aria-labelledby="modal-title"><div id="modal-body"></div></dialog>
+<dialog class="busy" id="busy" aria-live="assertive"><div class="busy-box"><span class="spinner"></span><span id="busy-text">Working…</span></div></dialog>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<input type="file" id="import-file" accept=".zip,application/zip" hidden>
+</body>
+</html>

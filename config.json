@@ -1,0 +1,30 @@
+{
+ "wc3_dir": "",
+ "backup_dir": "",
+ "categories": {
+  "progress": true,
+  "replays": false,
+  "mapdata": true,
+  "settings": true,
+  "ladder": false,
+  "maps": true,
+  "screenshots": false,
+  "movies": false,
+  "logs": false,
+  "cache": false,
+  "other": true
+ },
+ "extra_excludes": [],
+ "auto_on_change": false,
+ "auto_on_game_exit": true,
+ "auto_interval_minutes": 0,
+ "auto_quiet_seconds": 45,
+ "auto_min_gap_minutes": 10,
+ "keep_auto": 25,
+ "keep_pre_restore": 10,
+ "keep_manual": 0,
+ "safety_backup_before_restore": true,
+ "verify_after_backup": true,
+ "port": 8765,
+ "open_browser": true
+}
